@@ -461,13 +461,24 @@ body:not([data-mode="solo"]) .solo-only { display: none; }
   .table {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     grid-template-areas:
+      "center center"
       "top    top"
       "left   right"
-      "center center"
       "bottom bottom";
     gap: 8px;
   }
-  .center { min-height: 72px; padding: 6px; flex-direction: row; gap: 20px; }
+  /* 刚打出的牌、赖子、剩余张数固定在屏幕顶部，否则会被底部的手牌挡住 */
+  .center {
+    position: sticky;
+    top: 0;
+    z-index: 4;
+    min-height: 72px;
+    padding: 6px;
+    flex-direction: row;
+    gap: 20px;
+    background: #1b4d36;
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35);
+  }
   .seat { padding: 8px; }
   .seat.bottom { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
   .my-hand .hand-row { flex-wrap: wrap; justify-content: center; }
@@ -534,8 +545,8 @@ body:not([data-mode="solo"]) .solo-only { display: none; }
 @media (max-width: 700px) {
   .table[data-players="3"] {
     grid-template-areas:
-      "left   right"
       "center center"
+      "left   right"
       "bottom bottom";
   }
 }

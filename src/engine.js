@@ -318,9 +318,9 @@ export class Engine {
     return { kind: 'turn', actions, discards, liang };
   }
 
-  // hand13 再来哪些牌能胡（按这个玩法的规则）
+  // hand13 再来哪些牌能胡（按这个玩法的规则）；只能自摸的玩法按自摸来算
   waits(p, hand13 = p.hand) {
-    return this.v.kinds.filter((t) => this.v.checkWin(this, p, t, { self: false, hand: hand13, probe: true }));
+    return this.v.kinds.filter((t) => this.v.checkWin(this, p, t, { self: this.v.selfDrawOnly, hand: hand13, probe: true }));
   }
 
   // shared：一炮多响时第二家以后，这张牌是"共用"的

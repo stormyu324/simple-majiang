@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Engine } from '../src/engine.js';
 import { VARIANTS } from '../src/variants.js';
+import { winBlocker } from '../src/bot.js';
 import { standardWin, sevenPairs } from '../src/hand.js';
 import { parseTiles as parse, toCounts } from '../src/tiles.js';
 
@@ -66,6 +67,30 @@ test('红中麻将：只能自摸', () => {
   assert.equal(e.v.checkWin(e, p, T('5s'), { self: false }), null);
   p.hand.push(T('5s'));
   assert.ok(e.v.checkWin(e, p, T('5s'), { self: true }));
+});
+
+test('红中麻将：听牌提示按自摸算', () => {
+  const { e, p } = setup('hongzhong', { hand: '123m456m789s111p5s', laizi: 31 });
+  const waits = e.waits(p);
+  assert.ok(waits.includes(T('5s')));
+  assert.ok(waits.includes(31)); // 红中是万能牌
+  assert.ok(!waits.includes(T('9m')));
+  // 能胡别人打的牌的玩法不受影响
+  const s = setup('simple', { hand: '123m456m789s111p5s' });
+  assert.deepEqual(s.e.waits(s.p), [T('5s')]);
+});
+
+test('提示：武汉麻将先杠红中/皮子，再提醒开口', () => {
+  const opt = { laizi: T('9p'), pizi: [T('8p'), 31] };
+  let { e } = setup('wuhan', { hand: '123m456m789s111p5z', ...opt });
+  assert.deepEqual(winBlocker(e, 0), { kind: 'pizi', tile: 31 });
+  ({ e } = setup('wuhan', { hand: '123m456m789s111p5s', ...opt }));
+  assert.deepEqual(winBlocker(e, 0), { kind: 'open' });
+  ({ e } = setup('wuhan', { hand: '123m456m789s5s', melds: [['peng', '111p']], ...opt }));
+  assert.equal(winBlocker(e, 0), null);
+  // 没有这些规则的玩法不提醒
+  ({ e } = setup('simple', { hand: '123m456m789s111p5z' }));
+  assert.equal(winBlocker(e, 0), null);
 });
 
 test('全电脑对局：每种玩法都能打完，分数总和为 0', async () => {

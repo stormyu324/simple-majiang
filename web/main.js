@@ -1,6 +1,6 @@
 import { Engine, probeEngine } from '../src/engine.js';
 import { VARIANTS, VARIANT_IDS, DEFAULT_VARIANT, getVariant } from '../src/variants.js';
-import { suggestDiscard } from '../src/bot.js';
+import { suggestDiscard, winBlocker } from '../src/bot.js';
 import { sortTiles, tileName, suitOf, SUIT_NAMES } from '../src/tiles.js';
 import { tileHTML, backHTML } from './tile-art.js';
 import { openTutorial } from './tutorial.js';
@@ -254,18 +254,32 @@ function hintFor(view, clickable) {
   if (!p.hand || p.won) return { text: '', suggest: null };
   const probe = probeEngine(currentVariant(), view);
   const req = view.pending;
+  const selfOnly = probe.v.selfDrawOnly ? '（只能自摸）' : '';
+  const blocker = winBlocker(probe, view.me);
+  const needOpen = blocker?.kind === 'open' ? '。还没开口：要先吃、碰或明杠一次才能胡' : '';
+  if (req?.kind === 'turn' && req.actions.some((a) => a.type === 'hu')) return { text: '💡 可以胡了！', suggest: null };
+  // 红中、皮子留在手里不能胡，先杠掉再考虑打哪张
+  if (req?.kind === 'turn' && blocker?.kind === 'pizi') {
+    const gang = req.actions.find((a) => a.type === 'pigang' && a.tile === blocker.tile);
+    if (gang) {
+      return { text: `💡 先点 <b>${esc(actionLabel(view, req, gang))}</b>：${tileName(gang.tile)}留在手里不能胡，杠掉还能补一张牌`, suggest: null };
+    }
+  }
   if (req?.kind === 'turn' && clickable.length) {
     const suggest = suggestDiscard(probe, view.me, clickable);
     const rest = [...p.hand];
     rest.splice(rest.indexOf(suggest), 1);
     const waits = probe.waits(probe.players[view.me], rest);
     const text = `💡 建议打 <b>${tileName(suggest)}</b>` +
-      (waits.length ? `，打完就听：<b>${waits.map(tileName).join('、')}</b>` : '');
+      (waits.length ? `，打完就听：<b>${waits.map(tileName).join('、')}</b>${selfOnly}` : '') + needOpen;
     return { text, suggest };
+  }
+  if (blocker?.kind === 'pizi') {
+    return { text: `💡 手里有 <b>${tileName(blocker.tile)}</b>，不能胡，轮到你时先把它杠掉`, suggest: null };
   }
   if (p.hand.length % 3 !== 1) return { text: '', suggest: null };
   const waits = probe.waits(probe.players[view.me]);
-  const text = waits.length ? `💡 听牌中！等：<b>${waits.map(tileName).join('、')}</b>` : '💡 还没听牌，继续凑牌';
+  const text = waits.length ? `💡 听牌中！等：<b>${waits.map(tileName).join('、')}</b>${selfOnly}` : `💡 还没听牌，继续凑牌${needOpen}`;
   return { text, suggest: null };
 }
 

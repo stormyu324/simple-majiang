@@ -136,6 +136,17 @@ export function botDecide(e, seat, req) {
   return null;
 }
 
+// 给"提示"用：离胡牌还缺什么条件（武汉麻将、晃晃的特殊规则），没有就返回 null
+//   { kind: 'pizi', tile }  手里有红中/皮子，要先杠掉
+//   { kind: 'open' }        还没开口，不能胡
+export function winBlocker(e, seat) {
+  const p = e.players[seat];
+  const pizi = p.hand.find((t) => e.isPizi(t));
+  if (pizi !== undefined) return { kind: 'pizi', tile: pizi };
+  if (e.v.requireOpen && !e.opened(p)) return { kind: 'open' };
+  return null;
+}
+
 // 给"提示"用：建议打哪张
 export function suggestDiscard(e, seat, choices) {
   return bestDiscard(e, seat, choices);

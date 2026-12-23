@@ -334,6 +334,7 @@ const huanghuang = {
 
 const hongzhong = {
   id: 'hongzhong',
+  selfDrawOnly: true,
   name: '红中麻将',
   short: '红中',
   players: 4,
@@ -583,6 +584,7 @@ const base = {
   swap3: false,
   dingque: false,
   liang: false,
+  selfDrawOnly: false,
   canClaimTile: () => true,
 };
 
