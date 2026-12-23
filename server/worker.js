@@ -13,6 +13,10 @@ export default {
 
     if (m[1]) {
       if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
+      // 每个 IP 每分钟最多创建 10 个房间，防止有人把房间号占满
+      const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
+      const limit = await env.CREATE_LIMIT?.limit({ key: ip });
+      if (limit && !limit.success) return Response.json({ error: '创建房间太频繁了，请过一分钟再试' }, { status: 429 });
       const { variant } = await request.json().catch(() => ({}));
       // 随机挑一个没人用的 4 位房间号
       for (let i = 0; i < 20; i++) {

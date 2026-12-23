@@ -144,7 +144,7 @@ function respond(choice) {
     refresh();
   } else if (ui.mode === 'online' && ui.online?.pending) {
     ui.answered = ui.online.pending.id;
-    ui.room.send({ t: 'act', choice });
+    ui.room.send({ t: 'act', id: ui.answered, choice });
     resetSelection();
     ui.deadline = null;
     refresh();
@@ -561,6 +561,11 @@ function onRoomMessage(msg) {
         showLobbyError(msg.msg);
       } else {
         toast(msg.msg);
+        // 这一步没被接受：重新显示按钮，让玩家再选一次
+        if (msg.id !== undefined && msg.id === ui.answered) {
+          ui.answered = null;
+          refresh();
+        }
       }
       return;
     case 'state':
@@ -705,7 +710,7 @@ function renderLobbyRoom() {
     : `<p>玩法：<b>${esc(v.name)}</b>（${v.players} 人）</p>`;
   box.querySelector('.seat-list').innerHTML = lobby.seats.slice(0, lobby.n).map((s, i) => {
     const who = s
-      ? `${esc(s.name)}${i === lobby.host ? ' <span class="tag">房主</span>' : ''}${i === me ? ' <span class="tag me">你</span>' : ''}`
+      ? `${esc(s.name)}${i === lobby.host ? ' <span class="tag">房主</span>' : ''}${i === me ? ' <span class="tag me">你</span>' : ''}${s.connected ? '' : ' <span class="tag warn">暂时离开</span>'}`
       : '<span class="muted">空位（开局后由电脑补上）</span>';
     return `<li><span class="wind">${WINDS[i]}</span>${who}</li>`;
   }).join('');

@@ -2,6 +2,9 @@
 // 所有牌局判定都在这里做；每个连接只收到它有权看到的内容：
 //   - 玩家：自己的手牌 + 所有明牌（打出的、碰出的、亮倒的、每家张数）
 //   - 观战者：只有明牌，局结束后才能看到所有人的手牌
+//
+// 存档：座位、积分和正在打的局都写进 storage。局面本身不存，只存随机数和每一步的选择，
+// 服务器重启（例如重新部署）后重放一遍，就回到断掉的那一步。
 import { Engine } from '../src/engine.js';
 import { DEFAULT_VARIANT, VARIANTS, getVariant } from '../src/variants.js';
 
@@ -10,18 +13,36 @@ const TURN_TIMEOUT = 30_000; // 出牌限时，超时由电脑替他打
 const CLAIM_TIMEOUT = 15_000; // 胡/碰/杠/吃 限时
 const SETUP_TIMEOUT = 30_000; // 换三张、定缺 限时
 const DISCONNECTED_DELAY = 600; // 掉线的玩家由电脑代打，稍等一下让大家看清
-const ROOM_TTL = 6 * 60 * 60 * 1000; // 房间号空闲 6 小时后可以被重新分配
+const AWAY_GRACE = 90_000; // 掉线后座位和房主身份保留多久（比如切到微信发邀请）
+const RESTORE_GRACE = 30_000; // 服务器重启后，等大家重新连上的时间，这段时间电脑不代打
+const ROOM_TTL = 6 * 60 * 60 * 1000; // 房间空闲 6 小时后删除，房间号可以重新分配
+const ALARM_EVERY = 10 * 60 * 1000; // 最多每 10 分钟推迟一次删除时间
+const TIMING = {
+  turn: TURN_TIMEOUT,
+  claim: CLAIM_TIMEOUT,
+  setup: SETUP_TIMEOUT,
+  disconnected: DISCONNECTED_DELAY,
+  away: AWAY_GRACE,
+  restore: RESTORE_GRACE,
+  pauseHuman: 300,
+  pauseBot: 800,
+  pauseOther: 500,
+};
 const MAX_NAME = 12;
 const MAX_LOG = 60;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const forever = () => new Promise(() => {});
+// 洗牌用加密级随机数，玩家没法从牌局里推算出后面的牌
+const randomFloat = () => crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32;
 const cleanName = (name) => String(name ?? '').trim().slice(0, MAX_NAME) || '玩家';
 
 export class MajiangRoom {
-  constructor(state) {
+  // timing 只有测试会传，用来缩短各种等待时间
+  constructor(state, env, timing) {
     this.state = state;
-    this.seats = [null, null, null, null]; // { name, token, ws, connected, joinOrder }
+    this.timing = { ...TIMING, ...timing };
+    this.seats = [null, null, null, null]; // { name, token, ws, connected, joinOrder, awayUntil, awayTimer }
     this.conns = new Map(); // ws -> { seat: number|null, role: 'player'|'spectator'|null }
     this.phase = 'lobby'; // lobby | playing | ended
     this.variant = DEFAULT_VARIANT;
@@ -29,9 +50,63 @@ export class MajiangRoom {
     this.dealer = 0;
     this.game = null;
     this.pending = [null, null, null, null]; // 正在等某个座位的玩家操作
-    this.askCounter = 0;
+    this.record = null; // 正在打的这局的存档 { names, humans, dealer, randoms, answers, logCount }
+    this.restoreUntil = 0;
+    // 请求编号从当前时间开始，服务器重启后也不会和之前的重复
+    this.askCounter = Date.now();
     this.logs = [];
     this.joinCounter = 0;
+    this.alarmAt = 0;
+    state.blockConcurrencyWhile(() => this.load());
+  }
+
+  // ---------- 存档 ----------
+
+  save() {
+    const seats = this.seats.map((s) => s && { name: s.name, token: s.token, joinOrder: s.joinOrder });
+    const { phase, variant, totals, dealer, logs, joinCounter, record } = this;
+    this.state.storage.put('room', JSON.stringify({ seats, phase, variant, totals, dealer, logs, joinCounter, record }));
+    this.touch();
+  }
+
+  // 有人在用就推迟删除时间
+  touch() {
+    const now = Date.now();
+    if (now - this.alarmAt < ALARM_EVERY) return;
+    this.alarmAt = now;
+    this.state.storage.put('claimed', now);
+    this.state.storage.setAlarm(now + ROOM_TTL);
+  }
+
+  // 太久没人用：清空存档，房间号可以重新分配
+  async alarm() {
+    if (this.conns.size > 0) {
+      this.alarmAt = 0;
+      this.touch();
+      return;
+    }
+    this.reset(DEFAULT_VARIANT);
+    this.alarmAt = 0;
+    await this.state.storage.deleteAll();
+  }
+
+  async load() {
+    const text = await this.state.storage.get('room');
+    if (!text) return;
+    const data = JSON.parse(text);
+    this.variant = data.variant;
+    this.totals = data.totals;
+    this.dealer = data.dealer;
+    this.logs = data.logs;
+    this.joinCounter = data.joinCounter;
+    this.seats = data.seats.map((s) => s && { ...s, ws: null, connected: false });
+    for (const s of this.seats) if (s) this.startAway(s);
+    if (data.phase === 'playing' && data.record) {
+      this.phase = 'playing';
+      this.restoreUntil = Date.now() + this.timing.restore;
+      this.runGame(data.record, true);
+    }
+    // 上一局已经打完的话回到等候室，积分和座位都还在
   }
 
   get n() {
@@ -48,8 +123,9 @@ export class MajiangRoom {
         return new Response('taken', { status: 409 });
       }
       const body = await request.json().catch(() => ({}));
-      await this.state.storage.put('claimed', Date.now());
       this.reset(VARIANTS[body.variant] ? body.variant : DEFAULT_VARIANT);
+      this.alarmAt = 0;
+      this.save();
       return new Response('ok');
     }
 
@@ -71,6 +147,9 @@ export class MajiangRoom {
   }
 
   reset(variant) {
+    for (const s of this.seats) clearTimeout(s?.awayTimer);
+    for (const p of this.pending) clearTimeout(p?.timer);
+    this.record = null;
     this.seats = [null, null, null, null];
     this.phase = 'lobby';
     this.variant = variant;
@@ -113,12 +192,19 @@ export class MajiangRoom {
         if (conn.seat !== this.hostSeat()) return;
         return this.setVariant(ws, msg.id);
       case 'act': {
-        const p = conn.seat === null ? null : this.pending[conn.seat];
+        if (conn.seat === null) return;
+        const p = this.pending[conn.seat];
+        // 回答的是已经超时的那一步：不能算到现在这一步头上（没带编号的是还没刷新的旧页面）
+        if (msg.id !== undefined && msg.id !== p?.id) {
+          return this.send(ws, { t: 'error', msg: '慢了一步，刚才那步已经超时自动处理了' });
+        }
         if (!p) return;
         const choice = this.game.validate(conn.seat, p.req, msg.choice);
-        if (!choice) return this.send(ws, { t: 'error', msg: '这一步不能这样走' });
+        if (!choice) return this.send(ws, { t: 'error', msg: '这一步不能这样走', id: p.id });
         return p.done(choice);
       }
+      case 'leave':
+        return this.leave(ws, conn);
       case 'ping':
         return this.send(ws, { t: 'pong' });
     }
@@ -144,6 +230,8 @@ export class MajiangRoom {
           this.conns.delete(s.ws);
           try { s.ws.close(4000, 'replaced'); } catch {}
         }
+        clearTimeout(s.awayTimer);
+        s.awayUntil = 0;
         s.ws = ws;
         s.connected = true;
       } else if (this.phase !== 'playing') {
@@ -171,6 +259,7 @@ export class MajiangRoom {
       logs: this.logs,
     });
     if (seat !== null) this.log(`${this.seats[seat].name} ${this.phase === 'playing' ? '回来了' : '进入了房间'}`);
+    if (seat !== null) this.save();
     this.broadcast();
   }
 
@@ -186,6 +275,7 @@ export class MajiangRoom {
     conn.role = 'player';
     this.send(ws, { t: 'welcome', role: 'player', seat, token: this.seats[seat].token, notice: '已入座', logs: this.logs });
     this.log(`${name} 入座了`);
+    this.save();
     this.broadcast();
   }
 
@@ -212,6 +302,7 @@ export class MajiangRoom {
     this.phase = 'lobby';
     this.game = null;
     this.log(`玩法换成了 ${VARIANTS[id].name}，积分清零`);
+    this.save();
     this.broadcast();
   }
 
@@ -222,25 +313,72 @@ export class MajiangRoom {
     const seat = conn.seat;
     if (seat !== null && this.seats[seat]?.ws === ws) {
       const s = this.seats[seat];
-      if (this.phase === 'lobby') {
-        this.seats[seat] = null; // 还没开局就直接空出座位
-        this.log(`${s.name} 离开了房间`);
-      } else {
-        s.connected = false;
-        s.ws = null;
+      s.connected = false;
+      s.ws = null;
+      this.startAway(s);
+      if (this.phase === 'playing') {
         this.log(`${s.name} 掉线了，电脑先替他打`);
         // 正在等他操作的话，马上交给电脑
         this.pending[seat]?.done(null);
+      } else {
+        this.log(`${s.name} 暂时离开了，座位先留着`);
       }
     }
     this.broadcast();
   }
 
+  // 掉线的人保留一会儿座位和房主身份，到时间还没回来再让出来
+  startAway(s) {
+    clearTimeout(s.awayTimer);
+    s.awayUntil = Date.now() + this.timing.away;
+    s.awayTimer = setTimeout(() => {
+      s.awayUntil = 0;
+      const seat = this.seats.indexOf(s);
+      if (seat === -1 || s.connected) return;
+      if (this.phase === 'lobby') {
+        this.seats[seat] = null;
+        this.log(`${s.name} 离开了房间`);
+        this.save();
+      }
+      this.broadcast();
+    }, this.timing.away);
+  }
+
+  // 自己点了"离开房间"：马上让出座位；对局中还是由电脑代打
+  leave(ws, conn) {
+    const { seat } = conn;
+    const s = seat === null ? null : this.seats[seat];
+    this.conns.delete(ws);
+    if (s?.ws === ws) {
+      clearTimeout(s.awayTimer);
+      s.awayUntil = 0;
+      s.connected = false;
+      s.ws = null;
+      if (this.phase === 'playing') {
+        this.log(`${s.name} 离开了，电脑替他打`);
+        this.pending[seat]?.done(null);
+      } else {
+        this.seats[seat] = null;
+        this.log(`${s.name} 离开了房间`);
+      }
+      this.save();
+    }
+    try { ws.close(1000, 'left'); } catch {}
+    this.broadcast();
+  }
+
+  // 在线，或者刚掉线、座位还保留着
+  present(s) {
+    return Boolean(s && (s.connected || s.awayUntil > Date.now()));
+  }
+
   // 等某个座位的真人回答；掉线或超时返回 null，由电脑代替
   ask(seat, req) {
     const s = this.seats[seat];
-    if (!s || !s.connected) return sleep(DISCONNECTED_DELAY).then(() => null);
-    const timeout = req.kind === 'turn' ? TURN_TIMEOUT : req.kind === 'claim' ? CLAIM_TIMEOUT : SETUP_TIMEOUT;
+    // 服务器刚重启时大家都还没连上，照常等，不急着让电脑代打
+    const waiting = s && (s.connected || (this.present(s) && Date.now() < this.restoreUntil));
+    if (!waiting) return sleep(this.timing.disconnected).then(() => null);
+    const timeout = req.kind === 'turn' ? this.timing.turn : req.kind === 'claim' ? this.timing.claim : this.timing.setup;
     return new Promise((resolve) => {
       const p = {
         id: ++this.askCounter,
@@ -263,14 +401,14 @@ export class MajiangRoom {
   hostSeat() {
     let host = null;
     this.seats.forEach((s, i) => {
-      if (s?.connected && (host === null || s.joinOrder < this.seats[host].joinOrder)) host = i;
+      if (this.present(s) && (host === null || s.joinOrder < this.seats[host].joinOrder)) host = i;
     });
     return host;
   }
 
   startGame() {
     // 上一局掉线没回来的玩家让出座位，空座位都由电脑来打
-    this.seats = this.seats.map((s) => (s?.connected ? s : null));
+    this.seats = this.seats.map((s) => (this.present(s) ? s : null));
     this.pending.forEach((p) => p && clearTimeout(p.timer));
     this.pending = [null, null, null, null];
     const n = this.n;
@@ -279,15 +417,45 @@ export class MajiangRoom {
 
     this.logs = [];
     this.phase = 'playing';
+    this.restoreUntil = 0;
+    this.runGame({ names, humans, dealer: this.dealer, randoms: [], answers: names.map(() => []), logCount: 0 });
+    this.save();
+  }
+
+  // 开始一局；restore 为 true 时先按存档重放到断掉的那一步，再接着打
+  runGame(record, restore = false) {
+    const { names, humans, dealer } = record;
+    const { timing } = this;
+    const oldRandoms = restore ? [...record.randoms] : [];
+    const oldLogs = restore ? record.logCount : 0;
+    let logged = 0;
+    this.record = record;
     const game = new Engine(getVariant(this.variant), {
       names,
       humans,
-      dealer: this.dealer,
+      dealer,
+      random: () => {
+        if (oldRandoms.length) return oldRandoms.shift();
+        const x = randomFloat();
+        record.randoms.push(x);
+        return x;
+      },
+      replay: restore ? record.answers : null,
+      onAnswer: (seat, choice) => {
+        if (this.game !== game) return;
+        record.answers[seat].push(choice);
+        this.save();
+      },
       decide: (seat, req) => this.ask(seat, req),
-      log: (msg) => this.game === game && this.log(msg),
-      onChange: () => this.game === game && this.broadcast(),
+      log: (msg) => {
+        if (this.game !== game || ++logged <= oldLogs) return; // 重放时不重复记录
+        record.logCount = logged;
+        this.log(msg);
+      },
+      onChange: () => this.game === game && !game.replaying && this.broadcast(),
       pause: async (kind, seat) => {
-        await sleep(kind === 'discard' ? (humans[seat] ? 300 : 800) : 500);
+        if (game.replaying) return;
+        await sleep(kind === 'discard' ? (humans[seat] ? timing.pauseHuman : timing.pauseBot) : timing.pauseOther);
         if (this.game !== game) await forever();
       },
     });
@@ -297,9 +465,20 @@ export class MajiangRoom {
       result.deltas.forEach((d, i) => { this.totals[i] += d; });
       this.dealer = result.nextDealer;
       this.phase = 'ended';
+      this.record = null;
+      this.save();
       this.broadcast();
     }).catch((err) => {
-      this.log(`出错了：${err.message}`);
+      // 不能让房间卡在"对局中"：这局作废，回到等候室，积分保留
+      if (this.game !== game) return;
+      this.pending.forEach((p) => clearTimeout(p?.timer));
+      this.pending = [null, null, null, null];
+      this.game = null;
+      this.record = null;
+      this.phase = 'lobby';
+      this.log(`这局没法继续了（${err.message}），作废重开，积分不变`);
+      this.save();
+      this.broadcast();
     });
   }
 

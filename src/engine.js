@@ -25,7 +25,9 @@ const count = (hand, tile) => hand.filter((t) => t === tile).length;
 
 export class Engine {
   // names / humans：每个座位的名字、是否真人；decide(seat, request) 只对真人调用
-  constructor(variant, { names, humans, decide, random = Math.random, log = () => {}, onChange = () => {}, pause = async () => {}, dealer = 0 }) {
+  // onAnswer(seat, choice)：每做完一个选择（包括电脑的）调用一次，用来存档
+  // replay：存档里每个座位依次做过的选择。随机数也相同的话，重放一遍就回到存档时的局面
+  constructor(variant, { names, humans, decide, random = Math.random, log = () => {}, onChange = () => {}, pause = async () => {}, dealer = 0, onAnswer = () => {}, replay = null }) {
     this.v = variant;
     this.n = variant.players;
     this.random = random;
@@ -33,6 +35,8 @@ export class Engine {
     this.log = log;
     this.onChange = onChange;
     this.pause = pause;
+    this.onAnswer = onAnswer;
+    this.replay = replay ? replay.map((list) => [...list]) : null;
     this.dealer = dealer % this.n;
     this.players = Array.from({ length: this.n }, (_, i) => ({
       name: names[i],
@@ -414,7 +418,24 @@ export class Engine {
 
   // ---------- 询问玩家 ----------
 
+  // 是否还在重放存档
+  get replaying() {
+    return Boolean(this.replay?.some((list) => list.length));
+  }
+
   async ask(seat, req) {
+    if (this.replay?.[seat]?.length) {
+      const choice = this.validate(seat, req, this.replay[seat].shift());
+      // 规则代码改过以后，旧存档可能对不上
+      if (!choice) throw new Error('存档和现在的规则对不上');
+      return choice;
+    }
+    const choice = await this.choose(seat, req);
+    this.onAnswer(seat, choice);
+    return choice;
+  }
+
+  async choose(seat, req) {
     const p = this.players[seat];
     if (p.isHuman && this.decide) {
       let choice = null;

@@ -43,8 +43,32 @@ export class OnlineRoom {
     this.handlers = handlers;
     this.closed = false;
     this.retries = 0;
+    this.stopped = false; // 不再自动重连（被别的窗口顶掉、房间不存在）
+    this.lastSeen = 0;
     this.connect();
     this.pinger = setInterval(() => this.send({ t: 'ping' }), 20_000);
+    this.onVisible = () => document.visibilityState === 'visible' && this.wake();
+    document.addEventListener('visibilitychange', this.onVisible);
+  }
+
+  // 从微信等别的应用切回来：手机可能已经把连接断了，马上确认一下，不等定时重连
+  wake() {
+    if (this.closed || this.stopped) return;
+    const { ws } = this;
+    if (ws.readyState === WebSocket.CONNECTING) return;
+    if (ws.readyState !== WebSocket.OPEN) return this.reconnectNow();
+    // 看起来还连着，但可能是假的：3 秒内没有回音就重连
+    const asked = Date.now();
+    this.send({ t: 'ping' });
+    setTimeout(() => {
+      if (!this.closed && !this.stopped && this.ws === ws && this.lastSeen < asked) this.reconnectNow();
+    }, 3000);
+  }
+
+  reconnectNow() {
+    clearTimeout(this.retryTimer);
+    this.retries = 1;
+    this.connect();
   }
 
   connect() {
@@ -62,6 +86,8 @@ export class OnlineRoom {
       this.handlers.onStatus('connected');
     };
     ws.onmessage = (e) => {
+      if (this.ws !== ws) return;
+      this.lastSeen = Date.now();
       let msg;
       try { msg = JSON.parse(e.data); } catch { return; }
       if (msg.t === 'welcome') {
@@ -75,20 +101,22 @@ export class OnlineRoom {
       if (this.ws !== ws) return;
       // 4000：同一个座位在别的窗口打开了，这边就不再抢回来
       if (this.closed || this.fatal || e.code === 4000) {
+        this.stopped = true;
         this.stop();
         this.handlers.onStatus(e.code === 4000 ? 'replaced' : 'closed');
         return;
       }
       if (!opened && this.retries === 0) {
+        this.stopped = true;
         this.stop();
         this.handlers.onStatus('failed');
         return;
       }
       if (this.retries++ < 10) {
         this.handlers.onStatus('reconnecting');
-        setTimeout(() => !this.closed && this.connect(), Math.min(1000 * this.retries, 5000));
+        this.retryTimer = setTimeout(() => !this.closed && this.connect(), Math.min(1000 * this.retries, 5000));
       } else {
-        this.stop();
+        // 先不再试；切回这个页面时还会重连（见 wake）
         this.handlers.onStatus('failed');
       }
     };
@@ -100,10 +128,13 @@ export class OnlineRoom {
 
   stop() {
     clearInterval(this.pinger);
+    clearTimeout(this.retryTimer);
+    document.removeEventListener('visibilitychange', this.onVisible);
   }
 
   close() {
     this.closed = true;
+    this.send({ t: 'leave' }); // 告诉服务器是自己离开的，座位不用保留
     this.stop();
     try { this.ws?.close(); } catch {}
   }
